@@ -8,6 +8,7 @@ import (
 
 	xpp "github.com/mmcdole/goxpp/v2"
 	"golang.org/x/net/html"
+	htmlatom "golang.org/x/net/html/atom"
 )
 
 var (
@@ -30,16 +31,20 @@ var (
 		"usemap":     true,
 	}
 
-	// List of xml attributes that contain URIs to be resolved relative to
-	// xml:base
-	// From the Atom spec https://tools.ietf.org/html/rfc4287
+	// XML attributes whose values are URI references, resolved relative to
+	// xml:base: href, scheme, src and uri from Atom (RFC 4287), and url from
+	// RSS <enclosure> and <source> and from Media RSS.
 	uriAttrs = map[string]bool{
 		"href":   true,
 		"scheme": true,
 		"src":    true,
 		"uri":    true,
+		"url":    true,
 	}
 )
+
+// xmlWhitespace is the XML 1.0 whitespace set (the S production).
+const xmlWhitespace = " \t\r\n"
 
 // XMLBase.NextTag iterates through the tokens until it reaches a StartTag or
 // EndTag. It resolves urls in tag attributes relative to the current xml:base.
@@ -79,24 +84,39 @@ func NextTag(p *xpp.Parser) (event xpp.EventType, err error) {
 	return
 }
 
-// resolve relative URI attributes according to xml:base
+// resolveAttrs trims surrounding XML whitespace from URI attributes and, when
+// an xml:base is in scope, resolves them against it. Without a base the
+// trimmed value is kept as written, never normalized by url.Parse.
 func resolveAttrs(p *xpp.Parser) error {
-	for i, attr := range p.Attrs() {
-		lowerName := strings.ToLower(attr.Name.Local)
-		if uriAttrs[lowerName] {
-			absURL, err := XmlBaseResolveUrl(p.BaseURL(), attr.Value)
-			if err == nil && absURL != nil {
-				p.Attrs()[i].Value = absURL.String()
-			}
-			// Continue processing even if URL resolution fails (e.g., for non-HTTP URIs like at://)
+	base := p.BaseURL()
+	attrs := p.Attrs()
+	for i, attr := range attrs {
+		local := strings.ToLower(attr.Name.Local)
+		if !uriAttrs[local] {
+			continue
 		}
+		v := strings.Trim(attr.Value, xmlWhitespace)
+		if base != nil {
+			if local == "scheme" {
+				// RFC 4287 §4.2.2.2: scheme is an IRI, not a relative reference;
+				// keep empty values empty and absolute IRIs character-for-character.
+				v = ResolveIRIIfBase(base, v)
+			} else {
+				// An empty reference resolves to the base itself (RFC 3986 5.2).
+				// A value url.Parse rejects is kept unresolved.
+				if abs, err := XmlBaseResolveUrl(base, v); err == nil {
+					v = abs.String()
+				}
+			}
+		}
+		attrs[i].Value = v
 	}
 	return nil
 }
 
 // resolve u relative to b
 func XmlBaseResolveUrl(b *url.URL, u string) (*url.URL, error) {
-	relURL, err := url.Parse(strings.TrimLeft(u, " "))
+	relURL, err := url.Parse(strings.Trim(u, xmlWhitespace))
 	if err != nil {
 		return nil, err
 	}
@@ -124,17 +144,60 @@ func ResolveURLIfBase(base *url.URL, s string) string {
 	return s
 }
 
-// Transforms html by resolving any relative URIs in attributes
-// if an error occurs during parsing or serialization, then the original string
+// ResolveIRIIfBase is ResolveURLIfBase for elements and attributes that hold
+// absolute IRIs (such as atom:id and atom:category/@scheme per RFC 4287):
+// values that already carry a scheme are returned verbatim without
+// percent-encoding or dot-segment normalization, while malformed relative
+// references still resolve against base as a permissive fallback.
+func ResolveIRIIfBase(base *url.URL, s string) string {
+	if base == nil || s == "" || hasURIScheme(s) {
+		return s
+	}
+	return ResolveURLIfBase(base, s)
+}
+
+// hasURIScheme reports whether s starts with an RFC 3986 scheme ("scheme:").
+func hasURIScheme(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ':':
+			return i > 0
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+		case i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// ResolveHTMLAttr resolves val against base when name is a known HTML URI
+// attribute and base is non-nil; otherwise val is returned unchanged.
+func ResolveHTMLAttr(base *url.URL, name, val string) string {
+	if base == nil || !htmlURIAttrs[strings.ToLower(name)] {
+		return val
+	}
+	if abs, err := XmlBaseResolveUrl(base, val); err == nil && abs != nil {
+		return abs.String()
+	}
+	return val
+}
+
+// ResolveHTML resolves relative URIs in HTML attributes against base.
+// If an error occurs during parsing or serialization, the original string
 // is returned along with the error.
 func ResolveHTML(base *url.URL, relHTML string) (string, error) {
 	if base == nil {
 		return relHTML, nil
 	}
 
-	htmlReader := strings.NewReader(relHTML)
-
-	doc, err := html.Parse(htmlReader)
+	body := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: htmlatom.Body,
+		Data:     "body",
+	}
+	nodes, err := html.ParseFragment(strings.NewReader(relHTML), body)
 	if err != nil {
 		return relHTML, err
 	}
@@ -158,18 +221,13 @@ func ResolveHTML(base *url.URL, relHTML string) (string, error) {
 		}
 	}
 
-	visit(doc)
 	var w bytes.Buffer
-	err = html.Render(&w, doc)
-	if err != nil {
-		return relHTML, err
+	for _, n := range nodes {
+		visit(n)
+		if err := html.Render(&w, n); err != nil {
+			return relHTML, err
+		}
 	}
 
-	// html.Render() always writes a complete html5 document, so strip the html
-	// and body tags
-	absHTML := w.String()
-	absHTML = strings.TrimPrefix(absHTML, "<html><head></head><body>")
-	absHTML = strings.TrimSuffix(absHTML, "</body></html>")
-
-	return absHTML, err
+	return w.String(), nil
 }
