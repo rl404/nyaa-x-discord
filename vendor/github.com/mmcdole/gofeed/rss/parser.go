@@ -27,7 +27,6 @@ type Parser struct{}
 
 // Parse parses an xml feed into an rss.Feed
 func (rp *Parser) Parse(feed io.Reader) (*Feed, error) {
-	feed = shared.NewControlCharFilterReader(feed)
 	p := shared.NewXMLParser(feed)
 
 	_, err := shared.FindRoot(p)
@@ -51,6 +50,7 @@ func (rp *Parser) parseRoot(p *xpp.Parser) (*Feed, error) {
 	var image *Image
 	items := []*Item{}
 
+	isRDF := strings.EqualFold(p.Name(), "rdf")
 	ver := rp.parseVersion(p)
 
 	// Some feeds stamp a bogus default namespace on <rss>, which every
@@ -71,6 +71,9 @@ func (rp *Parser) parseRoot(p *xpp.Parser) (*Feed, error) {
 		var err error
 		switch name {
 		case "channel":
+			if isRDF && ver == "" {
+				ver = rssVersionForNamespace(p.Space())
+			}
 			channel, err = rp.parseChannel(p, native)
 		case "item":
 			var item *Item
@@ -243,6 +246,15 @@ func (rp *Parser) parseItem(p *xpp.Parser, native []string) (item *Item, err err
 	}
 
 	item = &Item{}
+	// RSS 1.0 identifies items with rdf:about rather than a <guid> child.
+	if p.Space() == shared.RSS10Namespace {
+		for _, attr := range p.Attrs() {
+			if attr.Name.Space == shared.RDFNamespace && attr.Name.Local == "about" && attr.Value != "" {
+				item.GUID = &GUID{Value: attr.Value}
+				break
+			}
+		}
+	}
 	extensions := ext.Extensions{}
 	categories := []*Category{}
 	enclosures := []*Enclosure{}
@@ -517,7 +529,7 @@ func (rp *Parser) parseTextInput(p *xpp.Parser) (*TextInput, error) {
 		case "name":
 			ti.Name, err = shared.ParseText(p)
 		case "link":
-			ti.Link, err = shared.ParseText(p)
+			ti.Link, err = shared.ParseTextURL(p)
 		default:
 			err = p.Skip()
 		}
@@ -616,6 +628,16 @@ func (rp *Parser) parseCloud(p *xpp.Parser) (*Cloud, error) {
 	return cloud, nil
 }
 
+func rssVersionForNamespace(ns string) string {
+	switch strings.TrimSpace(ns) {
+	case shared.RSS10Namespace:
+		return "1.0"
+	case shared.RSS09Namespace, shared.RSS09AltNamespace:
+		return "0.9"
+	}
+	return ""
+}
+
 func (rp *Parser) parseVersion(p *xpp.Parser) (ver string) {
 	name := strings.ToLower(p.Name())
 	if name == "rss" {
@@ -624,24 +646,14 @@ func (rp *Parser) parseVersion(p *xpp.Parser) (ver string) {
 		// RSS 0.9 and 1.0 are RDF vocabularies. Their namespace may use
 		// either the default binding or any document-defined prefix.
 		namespaces := p.Namespaces()
-		defaultNamespace := strings.TrimSpace(namespaces[""])
-		known := []struct {
-			namespace string
-			version   string
-		}{
-			{shared.RSS10Namespace, "1.0"},
-			{shared.RSS09Namespace, "0.9"},
-			{shared.RSS09AltNamespace, "0.9"},
+		if v := rssVersionForNamespace(namespaces[""]); v != "" {
+			return v
 		}
-		for _, candidate := range known {
-			if defaultNamespace == candidate.namespace {
-				return candidate.version
-			}
-		}
-		for _, candidate := range known {
+		// Prefer RSS 1.0 over 0.9 if both prefixes are declared on <rdf:RDF>.
+		for _, candidate := range []string{shared.RSS10Namespace, shared.RSS09Namespace, shared.RSS09AltNamespace} {
 			for prefix, namespace := range namespaces {
-				if prefix != "" && strings.TrimSpace(namespace) == candidate.namespace {
-					return candidate.version
+				if prefix != "" && strings.TrimSpace(namespace) == candidate {
+					return rssVersionForNamespace(candidate)
 				}
 			}
 		}

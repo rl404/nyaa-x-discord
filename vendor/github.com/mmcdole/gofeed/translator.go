@@ -91,9 +91,9 @@ func (t *DefaultRSSTranslator) Translate(feed interface{}) (*Feed, error) {
 	result.FeedLink = t.translateFeedFeedLink(rss)
 	result.Links = t.translateFeedLinks(rss)
 
-	if author := t.translateFeedAuthor(rss); author != nil {
-		result.Author = author
-		result.Authors = []*Person{author}
+	if authors := t.translateFeedAuthors(rss); len(authors) > 0 {
+		result.Authors = authors
+		result.Author = authors[0]
 	}
 
 	result.Image = t.translateFeedImage(rss)
@@ -130,18 +130,22 @@ func (t *DefaultRSSTranslator) translateFeedItem(rssItem *rss.Item) *Item {
 		item.Content = t.atomExtValue(rssItem.Extensions, "content")
 	}
 
+	if item.Link == "" {
+		item.Link = t.atomExtAlternateLink(rssItem.Extensions)
+	}
 	if len(rssItem.Links) > 0 {
 		item.Links = append(item.Links, rssItem.Links...)
 	}
+	item.Links = append(item.Links, t.atomExtLinks(rssItem.Extensions)...)
 
 	item.Published = t.translateItemPublished(rssItem)
 	item.PublishedParsed = t.translateItemPublishedParsed(rssItem)
 	item.Updated = t.translateItemUpdated(rssItem)
 	item.UpdatedParsed = t.translateItemUpdatedParsed(rssItem)
 
-	if author := t.translateItemAuthor(rssItem); author != nil {
-		item.Author = author
-		item.Authors = []*Person{author}
+	if authors := t.translateItemAuthors(rssItem); len(authors) > 0 {
+		item.Authors = authors
+		item.Author = authors[0]
 	}
 
 	if rssItem.GUID != nil {
@@ -154,22 +158,11 @@ func (t *DefaultRSSTranslator) translateFeedItem(rssItem *rss.Item) *Item {
 	return item
 }
 
-func (t *DefaultRSSTranslator) translateFeedLink(rss *rss.Feed) (link string) {
+func (t *DefaultRSSTranslator) translateFeedLink(rss *rss.Feed) string {
 	if rss.Link != "" {
 		return rss.Link
 	}
-	// Fall back to an embedded atom:link with rel="alternate" (or no rel),
-	// which points at the site the way <link> does.
-	for _, ex := range t.extensionsForKeys([]string{"atom", "atom10", "atom03"}, rss.Extensions) {
-		if links, ok := ex["link"]; ok {
-			for _, l := range links {
-				if l.Attrs["rel"] == "" || l.Attrs["rel"] == "alternate" {
-					return l.Attrs["href"]
-				}
-			}
-		}
-	}
-	return ""
+	return t.atomExtAlternateLink(rss.Extensions)
 }
 
 func (t *DefaultRSSTranslator) translateFeedFeedLink(rss *rss.Feed) (link string) {
@@ -177,7 +170,7 @@ func (t *DefaultRSSTranslator) translateFeedFeedLink(rss *rss.Feed) (link string
 	for _, ex := range atomExtensions {
 		if links, ok := ex["link"]; ok {
 			for _, l := range links {
-				if l.Attrs["rel"] == "self" {
+				if canonicalAtomRel(l.Attrs["rel"]) == "self" {
 					link = l.Attrs["href"]
 				}
 			}
@@ -190,35 +183,61 @@ func (t *DefaultRSSTranslator) translateFeedLinks(rss *rss.Feed) (links []string
 	if len(rss.Links) > 0 {
 		links = append(links, rss.Links...)
 	}
-	atomExtensions := t.extensionsForKeys([]string{"atom", "atom10", "atom03"}, rss.Extensions)
-	for _, ex := range atomExtensions {
-		if lks, ok := ex["link"]; ok {
-			for _, l := range lks {
-				if l.Attrs["rel"] == "" || l.Attrs["rel"] == "alternate" || l.Attrs["rel"] == "self" {
-					links = append(links, l.Attrs["href"])
-				}
+	return append(links, t.atomExtLinks(rss.Extensions)...)
+}
+
+// atomExtAlternateLink returns the href of the first embedded atom:link with
+// rel="alternate" (or no rel), matching the role of a plain RSS <link>.
+func (t *DefaultRSSTranslator) atomExtAlternateLink(exts ext.Extensions) string {
+	for _, ex := range t.extensionsForKeys([]string{"atom", "atom10", "atom03"}, exts) {
+		for _, l := range ex["link"] {
+			rel := canonicalAtomRel(l.Attrs["rel"])
+			if (rel == "" || rel == "alternate") && l.Attrs["href"] != "" {
+				return l.Attrs["href"]
+			}
+		}
+	}
+	return ""
+}
+
+// atomExtLinks returns the hrefs of embedded atom:link elements with rel
+// alternate, self, or omitted.
+func (t *DefaultRSSTranslator) atomExtLinks(exts ext.Extensions) (links []string) {
+	for _, ex := range t.extensionsForKeys([]string{"atom", "atom10", "atom03"}, exts) {
+		for _, l := range ex["link"] {
+			rel := canonicalAtomRel(l.Attrs["rel"])
+			if (rel == "" || rel == "alternate" || rel == "self") && l.Attrs["href"] != "" {
+				links = append(links, l.Attrs["href"])
 			}
 		}
 	}
 	return
 }
 
-// translateFeedAuthor picks the feed author from the first populated source:
-// managingEditor, webMaster, dc:author, dc:creator, then itunes:author.
-func (t *DefaultRSSTranslator) translateFeedAuthor(rss *rss.Feed) *Person {
-	switch {
-	case rss.ManagingEditor != "":
-		return personFromText(rss.ManagingEditor)
-	case rss.WebMaster != "":
-		return personFromText(rss.WebMaster)
-	case rss.DublinCoreExt != nil && rss.DublinCoreExt.Author != nil:
-		return personFromText(firstString(rss.DublinCoreExt.Author))
-	case rss.DublinCoreExt != nil && rss.DublinCoreExt.Creator != nil:
-		return personFromText(firstString(rss.DublinCoreExt.Creator))
-	case rss.ITunesExt != nil && rss.ITunesExt.Author != "":
-		return personFromText(rss.ITunesExt.Author)
+// translateFeedAuthors picks the feed authors from the first populated source:
+// managingEditor, webMaster, dc:author, dc:creator, itunes:author, then
+// embedded atom:author elements.
+func (t *DefaultRSSTranslator) translateFeedAuthors(rss *rss.Feed) []*Person {
+	if p := personFromText(rss.ManagingEditor); p != nil {
+		return []*Person{p}
 	}
-	return nil
+	if p := personFromText(rss.WebMaster); p != nil {
+		return []*Person{p}
+	}
+	if rss.DublinCoreExt != nil {
+		if ps := personsFromTexts(rss.DublinCoreExt.Author); len(ps) > 0 {
+			return ps
+		}
+		if ps := personsFromTexts(rss.DublinCoreExt.Creator); len(ps) > 0 {
+			return ps
+		}
+	}
+	if rss.ITunesExt != nil {
+		if p := personFromText(rss.ITunesExt.Author); p != nil {
+			return []*Person{p}
+		}
+	}
+	return t.atomExtAuthors(rss.Extensions)
 }
 
 // translateFeedImage picks the feed image from the first populated source:
@@ -249,6 +268,22 @@ func (t *DefaultRSSTranslator) translateFeedImage(rss *rss.Feed) *Image {
 	return firstImageFromHtmlDocument(rss.Description)
 }
 
+// splitKeywords splits a comma-separated iTunes keywords string into individual
+// categories, trimming surrounding whitespace from each and dropping empty
+// entries. This mirrors how a plain <category> contributes a trimmed value, so
+// "news, politics" yields "news","politics" (not " politics") and "a,,c" does
+// not yield an empty category.
+func splitKeywords(keywords string) []string {
+	parts := strings.Split(keywords, ",")
+	result := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
 // translateFeedCategories merges plain channel categories with itunes
 // keywords, itunes categories (and subcategories) and dc:subject values.
 func (t *DefaultRSSTranslator) translateFeedCategories(rss *rss.Feed) (categories []string) {
@@ -261,8 +296,7 @@ func (t *DefaultRSSTranslator) translateFeedCategories(rss *rss.Feed) (categorie
 	}
 
 	if rss.ITunesExt != nil && rss.ITunesExt.Keywords != "" {
-		keywords := strings.Split(rss.ITunesExt.Keywords, ",")
-		cats = append(cats, keywords...)
+		cats = append(cats, splitKeywords(rss.ITunesExt.Keywords)...)
 	}
 
 	if rss.ITunesExt != nil && rss.ITunesExt.Categories != nil {
@@ -349,24 +383,27 @@ func (t *DefaultRSSTranslator) translateItemPublishedParsed(rssItem *rss.Item) (
 	return
 }
 
-// translateItemAuthor picks the item author from the first populated source:
-// author, dc:author, dc:creator, itunes:author, then an embedded atom
-// author's name and email children.
-func (t *DefaultRSSTranslator) translateItemAuthor(rssItem *rss.Item) *Person {
-	switch {
-	case rssItem.Author != "":
-		return personFromText(rssItem.Author)
-	case rssItem.DublinCoreExt != nil && rssItem.DublinCoreExt.Author != nil:
-		return personFromText(firstString(rssItem.DublinCoreExt.Author))
-	case rssItem.DublinCoreExt != nil && rssItem.DublinCoreExt.Creator != nil:
-		return personFromText(firstString(rssItem.DublinCoreExt.Creator))
-	case rssItem.ITunesExt != nil && rssItem.ITunesExt.Author != "":
-		return personFromText(rssItem.ITunesExt.Author)
+// translateItemAuthors picks the item authors from the first populated source:
+// author, dc:author, dc:creator, itunes:author, then embedded atom:author
+// elements.
+func (t *DefaultRSSTranslator) translateItemAuthors(rssItem *rss.Item) []*Person {
+	if p := personFromText(rssItem.Author); p != nil {
+		return []*Person{p}
 	}
-	if name, email := t.atomExtChild(rssItem.Extensions, "author", "name"), t.atomExtChild(rssItem.Extensions, "author", "email"); name != "" || email != "" {
-		return &Person{Name: name, Email: email}
+	if rssItem.DublinCoreExt != nil {
+		if ps := personsFromTexts(rssItem.DublinCoreExt.Author); len(ps) > 0 {
+			return ps
+		}
+		if ps := personsFromTexts(rssItem.DublinCoreExt.Creator); len(ps) > 0 {
+			return ps
+		}
 	}
-	return nil
+	if rssItem.ITunesExt != nil {
+		if p := personFromText(rssItem.ITunesExt.Author); p != nil {
+			return []*Person{p}
+		}
+	}
+	return t.atomExtAuthors(rssItem.Extensions)
 }
 
 // translateItemImage picks the item image from the first populated source:
@@ -414,8 +451,7 @@ func (t *DefaultRSSTranslator) translateItemCategories(rssItem *rss.Item) (categ
 	}
 
 	if rssItem.ITunesExt != nil && rssItem.ITunesExt.Keywords != "" {
-		keywords := strings.Split(rssItem.ITunesExt.Keywords, ",")
-		cats = append(cats, keywords...)
+		cats = append(cats, splitKeywords(rssItem.ITunesExt.Keywords)...)
 	}
 
 	if rssItem.DublinCoreExt != nil && rssItem.DublinCoreExt.Subject != nil {
@@ -476,15 +512,32 @@ func (t *DefaultRSSTranslator) atomExtValue(exts ext.Extensions, name string) st
 	return ""
 }
 
-// atomExtChild returns the text of a child of the first matching Atom element
-// (e.g. author > name).
-func (t *DefaultRSSTranslator) atomExtChild(exts ext.Extensions, parent, child string) string {
+// atomExtAuthors extracts all embedded atom:author elements (name, email, uri)
+// from an RSS channel or item's extensions.
+func (t *DefaultRSSTranslator) atomExtAuthors(exts ext.Extensions) []*Person {
+	var authors []*Person
 	for _, m := range t.extensionsForKeys([]string{"atom", "atom10", "atom03"}, exts) {
-		if ps, ok := m[parent]; ok && len(ps) > 0 {
-			if cs, ok := ps[0].Children[child]; ok && len(cs) > 0 {
-				return cs[0].Value
+		for _, a := range m["author"] {
+			name := firstExtChildValue(a, "name")
+			email := firstExtChildValue(a, "email")
+			uri := firstExtChildValue(a, "uri")
+			if uri == "" {
+				uri = firstExtChildValue(a, "url")
+			}
+			if uri == "" {
+				uri = firstExtChildValue(a, "homepage")
+			}
+			if name != "" || email != "" || uri != "" {
+				authors = append(authors, &Person{Name: name, Email: email, URL: uri})
 			}
 		}
+	}
+	return authors
+}
+
+func firstExtChildValue(parent ext.Extension, child string) string {
+	if cs, ok := parent.Children[child]; ok && len(cs) > 0 {
+		return cs[0].Value
 	}
 	return ""
 }
@@ -505,6 +558,18 @@ func personFromText(text string) *Person {
 		return nil
 	}
 	return &Person{Name: name, Email: address}
+}
+
+// personsFromTexts converts a slice of free-form author strings into Persons,
+// dropping blank entries.
+func personsFromTexts(entries []string) []*Person {
+	var out []*Person
+	for _, e := range entries {
+		if p := personFromText(e); p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func firstImageFromHtmlDocument(document string) *Image {
@@ -575,7 +640,8 @@ func (t *DefaultAtomTranslator) Translate(feed interface{}) (*Feed, error) {
 		result.FeedLink = l.Href
 	}
 	for _, l := range atomFeed.Links {
-		if l.Rel == "" || l.Rel == "alternate" || l.Rel == "self" {
+		rel := canonicalAtomRel(l.Rel)
+		if rel == "" || rel == "alternate" || rel == "self" {
 			result.Links = append(result.Links, l.Href)
 		}
 	}
@@ -606,13 +672,13 @@ func (t *DefaultAtomTranslator) Translate(feed interface{}) (*Feed, error) {
 
 	result.Items = make([]*Item, 0, len(atomFeed.Entries))
 	for _, entry := range atomFeed.Entries {
-		result.Items = append(result.Items, t.translateFeedItem(entry))
+		result.Items = append(result.Items, t.translateFeedItem(entry, atomFeed.Authors))
 	}
 
 	return result, nil
 }
 
-func (t *DefaultAtomTranslator) translateFeedItem(entry *atom.Entry) *Item {
+func (t *DefaultAtomTranslator) translateFeedItem(entry *atom.Entry, feedAuthors []*atom.Person) *Item {
 	item := &Item{
 		Title:         entry.Title,
 		Description:   entry.Summary,
@@ -630,7 +696,8 @@ func (t *DefaultAtomTranslator) translateFeedItem(entry *atom.Entry) *Item {
 		item.Link = l.Href
 	}
 	for _, l := range entry.Links {
-		if l.Rel == "" || l.Rel == "alternate" || l.Rel == "self" {
+		rel := canonicalAtomRel(l.Rel)
+		if rel == "" || rel == "alternate" || rel == "self" {
 			item.Links = append(item.Links, l.Href)
 		}
 	}
@@ -645,15 +712,24 @@ func (t *DefaultAtomTranslator) translateFeedItem(entry *atom.Entry) *Item {
 		item.PublishedParsed = entry.UpdatedParsed
 	}
 
-	if len(entry.Authors) > 0 {
-		item.Authors = atomPersons(entry.Authors)
+	// RFC 4287 §4.1.2: an entry without authors inherits from its source,
+	// then from the containing feed.
+	authors := entry.Authors
+	if len(authors) == 0 && entry.Source != nil {
+		authors = entry.Source.Authors
+	}
+	if len(authors) == 0 {
+		authors = feedAuthors
+	}
+	if len(authors) > 0 {
+		item.Authors = atomPersons(authors)
 		item.Author = item.Authors[0]
 	}
 
 	item.Categories = atomCategories(entry.Categories)
 
 	for _, l := range entry.Links {
-		if l.Rel == "enclosure" {
+		if canonicalAtomRel(l.Rel) == "enclosure" {
 			item.Enclosures = append(item.Enclosures, &Enclosure{
 				URL:    l.Href,
 				Length: l.Length,
@@ -665,10 +741,18 @@ func (t *DefaultAtomTranslator) translateFeedItem(entry *atom.Entry) *Item {
 	return item
 }
 
+const ianaRelationPrefix = "http://www.iana.org/assignments/relation/"
+
+// canonicalAtomRel normalizes a full IANA relation IRI to its short name per
+// RFC 4287 §4.2.7.2, leaving other relation values unchanged.
+func canonicalAtomRel(rel string) string {
+	return strings.TrimPrefix(rel, ianaRelationPrefix)
+}
+
 // firstLinkWithRel returns the first link carrying the given rel, or nil.
 func firstLinkWithRel(rel string, links []*atom.Link) *atom.Link {
 	for _, link := range links {
-		if link.Rel == rel {
+		if canonicalAtomRel(link.Rel) == rel {
 			return link
 		}
 	}
@@ -766,7 +850,7 @@ func (t *DefaultJSONTranslator) Translate(feed interface{}) (*Feed, error) {
 
 	result.Items = make([]*Item, 0, len(jsonFeed.Items))
 	for _, i := range jsonFeed.Items {
-		result.Items = append(result.Items, t.translateFeedItem(i))
+		result.Items = append(result.Items, t.translateFeedItem(i, result))
 	}
 
 	// TODO UserComment is missing in global Feed
@@ -778,7 +862,7 @@ func (t *DefaultJSONTranslator) Translate(feed interface{}) (*Feed, error) {
 	return result, nil
 }
 
-func (t *DefaultJSONTranslator) translateFeedItem(jsonItem *json.Item) *Item {
+func (t *DefaultJSONTranslator) translateFeedItem(jsonItem *json.Item, feed *Feed) *Item {
 	item := &Item{
 		GUID:        jsonItem.ID,
 		Link:        jsonItem.URL,
@@ -824,6 +908,22 @@ func (t *DefaultJSONTranslator) translateFeedItem(jsonItem *json.Item) *Item {
 		item.Authors = jsonPersons(jsonItem.Authors)
 	} else if item.Author != nil {
 		item.Authors = []*Person{item.Author}
+	}
+
+	if jsonItem.Author == nil && jsonItem.Authors == nil && feed != nil {
+		if feed.Author != nil {
+			a := *feed.Author
+			item.Author = &a
+		}
+		if len(feed.Authors) > 0 {
+			item.Authors = make([]*Person, len(feed.Authors))
+			for i, a := range feed.Authors {
+				if a != nil {
+					cp := *a
+					item.Authors[i] = &cp
+				}
+			}
+		}
 	}
 
 	if len(jsonItem.Tags) > 0 {
