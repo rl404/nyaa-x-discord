@@ -12,8 +12,8 @@ require (
 	github.com/newrelic/go-agent/v3/integrations/nrmongo-v2 v1.0.2
 	github.com/rl404/fairy v0.27.1
 	github.com/spf13/cobra v1.10.2
-	go.mongodb.org/mongo-driver/v2 v2.10.1
-	golang.org/x/text v0.44.0
+	go.mongodb.org/mongo-driver/v2 v2.11.0
+	golang.org/x/text v0.45.0
 )
 
 require (
