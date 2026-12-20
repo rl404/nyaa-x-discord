@@ -9,7 +9,7 @@ require (
 	github.com/kelseyhightower/envconfig v1.4.0
 	github.com/mmcdole/gofeed v1.7.0
 	github.com/mmcdole/gofeed/v2 v2.0.1
-	github.com/newrelic/go-agent/v3 v3.46.0
+	github.com/newrelic/go-agent/v3 v3.47.0
 	github.com/newrelic/go-agent/v3/integrations/nrmongo-v2 v1.0.2
 	github.com/rl404/fairy v0.27.1
 	github.com/spf13/cobra v1.10.2

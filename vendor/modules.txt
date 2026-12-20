@@ -93,8 +93,8 @@ github.com/mmcdole/gofeed/rss
 # github.com/mmcdole/goxpp/v2 v2.0.0
 ## explicit; go 1.21
 github.com/mmcdole/goxpp/v2
-# github.com/newrelic/go-agent/v3 v3.46.0
-## explicit; go 1.26.0
+# github.com/newrelic/go-agent/v3 v3.47.0
+## explicit; go 1.26
 github.com/newrelic/go-agent/v3/internal
 github.com/newrelic/go-agent/v3/internal/cat
 github.com/newrelic/go-agent/v3/internal/com_newrelic_trace_v1
